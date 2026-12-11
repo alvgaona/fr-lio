@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lidar scan patterns: Livox Mid-360 vs Ouster OS1-64</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07090c; color: #c9d3dd; overflow: hidden;
+    font: 12px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  #view { position: fixed; inset: 0 0 260px 0; }
+  #view canvas, #pattern canvas { display: block; }
+  #hud { position: fixed; left: 16px; top: 12px; pointer-events: none; text-shadow: 0 1px 2px #000; }
+  #hud h1 { margin: 0 0 2px; font-size: 15px; font-weight: 600; color: #eef3f7; }
+  #hud small { color: #7f8c99; }
+  #stats { margin-top: 8px; font-size: 13px; white-space: pre; }
+  .mid360 { color: #6fe3ff; fill: #6fe3ff; stroke: #6fe3ff; }
+  .os1 { color: #ffb454; fill: #ffb454; stroke: #ffb454; }
+  #bottom { position: fixed; left: 0; right: 0; bottom: 0; height: 260px; display: flex;
+    border-top: 1px solid #1b232c; background: #0a0d11; }
+  .panel { position: relative; }
+  .panel > b { position: absolute; left: 0; top: 6px; font-weight: 400; color: #7f8c99; }
+  #patternBox { flex: 1; margin: 0 16px 0 58px; }
+  #pattern { position: absolute; inset: 28px 0 26px 0; border: 1px solid #1b232c; }
+  #pattern span { position: absolute; color: #7f8c99; font-size: 11px; white-space: nowrap; }
+  #covBox { width: 330px; border-left: 1px solid #1b232c; padding-left: 14px; }
+  #covBox > b { left: 14px; }
+  #cov { position: absolute; left: 14px; top: 28px; }
+  #cov text { fill: #7f8c99; stroke: none; font-size: 11px; }
+  #cov polyline { fill: none; }
+  #cov text.mid360 { fill: #6fe3ff; } #cov text.os1 { fill: #ffb454; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="hud">
+  <h1 id="title"></h1>
+  <small id="subtitle"></small>
+  <div id="stats">loading…</div>
+</div>
+<div id="bottom">
+  <div class="panel" id="patternBox"><b id="patternTitle"></b><div id="pattern"></div></div>
+  <div class="panel" id="covBox"><b id="covTitle"></b><svg id="cov" width="300" height="220"></svg></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import GUI from 'three/addons/libs/lil-gui.module.min.js';
+
+const stats = document.getElementById('stats');
+const DEG = Math.PI / 180;
+const O = [0, 0.6, 0];        // where each sensor's origin sits in the world (metres, y up)
+const T_MAX = 4;              // longest integration time offered, seconds
+// Axis-aligned scene: the room is hit from inside, the boxes from outside. [min, max] in metres.
+const ROOM = [[-6, 0, -4.5], [6, 3.2, 4.5]];
+const BOXES = [
+  [[2.5, 0, -1.6], [2.9, 3.2, -1.2]],      // pillar
+  [[-3.6, 0, 1.4], [-2.4, 1.0, 2.6]],      // crate
+  [[-3.3, 1.0, 1.7], [-2.7, 1.6, 2.3]],    // crate on top
+  [[-0.8, 0, 3.3], [1.6, 2.2, 3.5]],       // partition
+  [[-1.2, 0, -3.5], [0.8, 0.8, -2.7]],     // bench
+  [[1.2, 0, 1.1], [1.8, 0.9, 1.7]],        // cabinet
+  [[-5.2, 0, -2.2], [-4.6, 2.0, -0.6]],    // locker
+];
+
+// ---------- sensor definitions ----------
+// ray(i, r) writes beam i in the sensor frame (x forward, y left, z up):
+// r[0..2] = where the beam leaves the sensor (metres from the sensor origin), r[3..5] = unit direction.
+let midRaw, osMeta;
+try {
+  const get = async (url) => { const res = await fetch(url); if (!res.ok) throw new Error(url + ': ' + res.status); return res; };
+  midRaw = new Float32Array(await (await get('mid360.bin')).arrayBuffer());
+  osMeta = await (await get('os1-64-metadata.json')).json();
+} catch (e) {
+  stats.textContent = 'Could not load the data files. Serve the repository root over HTTP:\n  python -m http.server 8000\nthen open /viz/mid360/';
+  throw e;
+}
+const osBeams = osMeta.beam_intrinsics, OS_W = osMeta.lidar_data_format.columns_per_frame, OS_H = osMeta.lidar_data_format.pixels_per_column;
+console.assert(OS_W === 1024 && OS_H === 64 && osBeams.beam_altitude_angles.length === 64, 'unexpected OS1 metadata');
+
+const SENSORS = [
+  { // Livox's own simulation table: one (azimuth, zenith) pair per point, 4 s long.
+    id: 'mid360', name: 'Livox Mid-360', kind: 'non-repetitive',
+    note: '200,000 points/s · pattern: Livox simulation table, loops after 4 s · model: Livox CAD, detailed',
+    n: midRaw.length / 2, rate: 200000, group: 1, fovEl: [-7, 52], fresh: [0.20, 0.95, 1.0], old: [0.10, 0.28, 1.0],
+    ray(i, r) {
+      const az = midRaw[2 * i] * DEG, ze = midRaw[2 * i + 1] * DEG, s = Math.sin(ze);
+      r[0] = r[1] = r[2] = 0; r[3] = s * Math.cos(az); r[4] = s * Math.sin(az); r[5] = Math.cos(ze);
+    },
+    glb: '../../assets/livox_mid360/livox_mid360.glb', // detailed model with its own materials, already in metres
+    cadScale: 1,
+    bottom: -(0.0601 - 0.0143),   // origin is 14.3 mm below the top of the 60.1 mm body (user manual figure)
+    cadOriginAboveBottom: 0,      // model sits on y = 0
+    cadYaw: Math.PI / 2,          // model has the logo on +z and the connector on -z; sensor x (forward) is the logo side
+    plate: 0.075,
+  },
+  { // Ouster's published beam model, with one real unit's factory calibration (ouster-sdk test metadata).
+    id: 'os1', name: 'Ouster OS1-64', kind: 'repetitive',
+    cols: OS_W, hz: 10,           // lidar mode: columns per revolution, revolutions per second
+    get n() { return this.cols * OS_H; }, get rate() { return this.n * this.hz; },
+    get note() { return `${this.cols} × ${OS_H} beams at ${this.hz} Hz = ${this.rate.toLocaleString('en-US')} points/s · angles: factory calibration of one Gen 1 unit · model: Ouster CAD`; },
+    group: OS_H,                  // all 64 beams of a column fire together
+    fovEl: [Math.min(...osBeams.beam_altitude_angles), Math.max(...osBeams.beam_altitude_angles)],
+    fresh: [1.0, 0.72, 0.25], old: [1.0, 0.25, 0.08],
+    ray(i, r) {
+      const m = Math.floor(i / OS_H), b = i % OS_H, n = osBeams.lidar_origin_to_beam_origin_mm / 1000;
+      const enc = 2 * Math.PI * (1 - m / this.cols), a = enc - osBeams.beam_azimuth_angles[b] * DEG, phi = osBeams.beam_altitude_angles[b] * DEG;
+      // Ouster's lidar frame has x towards the connector: turn 180 deg about z so that x points forward.
+      r[0] = -n * Math.cos(enc); r[1] = -n * Math.sin(enc); r[2] = 0;
+      r[3] = -Math.cos(a) * Math.cos(phi); r[4] = -Math.sin(a) * Math.cos(phi); r[5] = Math.sin(phi);
+    },
+    glb: 'os1.glb',
+    cadScale: 0.001,              // CAD is in millimetres
+    bottom: -osMeta.lidar_intrinsics.lidar_to_sensor_transform[11] / 1000, // lidar origin is 36.18 mm above the base
+    cadOriginAboveBottom: 0,
+    cadYaw: Math.PI / 2,          // CAD has the connector on -z
+    plate: 0.1,
+  },
+];
+
+// ---------- every beam of each pattern, intersected once with the static scene ----------
+function cast(list) {
+  let tn, tf;
+  const slab = (b, o, d) => {   // ray o + t*d against a box: sets entry tn and exit tf
+    tn = -Infinity; tf = Infinity;
+    for (let k = 0; k < 3; k++) {
+      const inv = 1 / d[k];
+      let a = (b[0][k] - o[k]) * inv, c = (b[1][k] - o[k]) * inv;
+      if (a > c) { const s = a; a = c; c = s; }
+      if (a > tn) tn = a;
+      if (c < tf) tf = c;
+    }
+  };
+  const r = new Float64Array(6), o = [0, 0, 0], d = [0, 0, 0];
+  for (const S of list) {
+    const N = S.n;
+    S.period = N / S.rate;
+    S.org = new Float32Array(N * 3); S.hit = new Float32Array(N * 3); S.flat = new Float32Array(N * 3); S.time = new Float32Array(N);
+    S.elMin = 90; S.elMax = -90;
+    for (let i = 0; i < N; i++) {
+      S.ray(i, r);
+      // sensor frame (x, y, z) -> world (x, z, -y)
+      o[0] = O[0] + r[0]; o[1] = O[1] + r[2]; o[2] = O[2] - r[1];
+      d[0] = r[3]; d[1] = r[5]; d[2] = -r[4];
+      slab(ROOM, o, d);
+      let t = tf;
+      for (const b of BOXES) { slab(b, o, d); if (tn > 0 && tn <= tf && tn < t) t = tn; }
+      for (let k = 0; k < 3; k++) { S.org[3 * i + k] = o[k]; S.hit[3 * i + k] = o[k] + t * d[k]; }
+      const az = (Math.atan2(r[4], r[3]) / DEG + 360) % 360, el = Math.asin(r[5]) / DEG;
+      S.flat[3 * i] = az; S.flat[3 * i + 1] = el;
+      S.time[i] = Math.floor(i / S.group) * S.group / S.rate;
+      S.elMin = Math.min(S.elMin, el); S.elMax = Math.max(S.elMax, el);
+    }
+  }
+  const [mid, os] = SENSORS;
+  console.assert(mid.n === 800000 && Math.abs(mid.elMin + 7) < 0.5 && Math.abs(mid.elMax - 52) < 0.5, 'Mid-360 pattern does not match the spec', mid.elMin, mid.elMax);
+  console.assert(Math.abs(os.period - 1 / os.hz) < 1e-9 && os.elMin > -25 && os.elMax < 25, 'OS1 pattern looks wrong', os.elMin, os.elMax);
+}
+cast(SENSORS);
+
+// ---------- FOV coverage: fraction of angular cells (over the sensor's own FOV) that received a beam ----------
+function setCells(S, cs) {
+  const cols = Math.round(360 / cs), el0 = Math.floor(S.elMin / cs) * cs, rows = Math.max(1, Math.ceil((S.elMax - el0) / cs));
+  S.nCell = cols * rows;
+  S.cell = new Int32Array(S.n);
+  for (let i = 0; i < S.n; i++)
+    S.cell[i] = Math.min(rows - 1, Math.floor((S.flat[3 * i + 1] - el0) / cs)) * cols + Math.min(cols - 1, Math.floor(S.flat[3 * i] / cs));
+  // coverage accumulated from t = 0, sampled every 10 ms
+  const seen = new Uint8Array(S.nCell), step = Math.round(S.rate / 100);
+  S.curve = [];
+  for (let v = 0, n = 0; v < S.rate * T_MAX; v++) {
+    const c = S.cell[v % S.n];
+    if (!seen[c]) { seen[c] = 1; n++; }
+    if ((v + 1) % step === 0) S.curve.push(n / S.nCell);
+  }
+  // live coverage of the current window: per-cell hit counts, updated as points enter and leave
+  S.count = new Uint16Array(S.nCell); S.covered = 0; S.covHead = S.covTail = 0;
+}
+function liveCoverage(S, head, tail) {
+  if (tail < S.covTail || head < S.covHead || head - S.covHead > S.rate * T_MAX) { S.count.fill(0); S.covered = 0; S.covHead = S.covTail = tail; }
+  for (; S.covHead < head; S.covHead++) if (S.count[S.cell[S.covHead % S.n]]++ === 0) S.covered++;
+  for (; S.covTail < tail; S.covTail++) if (--S.count[S.cell[S.covTail % S.n]] === 0) S.covered--;
+  return S.covered / S.nCell;
+}
+
+// ---------- renderer, lighting ----------
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+view.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x07090c);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture; // image-based light
+scene.environmentIntensity = 0.45;
+const key = new THREE.DirectionalLight(0xfff1e0, 2.2);
+key.position.set(3.5, 9, 4.5);
+key.castShadow = true;
+key.shadow.mapSize.set(4096, 4096);
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.01;
+Object.assign(key.shadow.camera, { left: -8, right: 8, top: 8, bottom: -8, near: 1, far: 22 });
+scene.add(key);
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.02, 80);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.minDistance = 0.1;
+controls.maxDistance = 25;
+controls.target.set(...O);
+const lookFrom = (x, y, z) => { camera.position.set(x, y, z); controls.update(); };
+lookFrom(5.0, 2.7, 3.9);
+
+// ---------- room ----------
+const size = (b) => b[1].map((v, k) => v - b[0][k]), mid = (b) => b[1].map((v, k) => (v + b[0][k]) / 2);
+const room = new THREE.Mesh(new THREE.BoxGeometry(...size(ROOM)),
+  new THREE.MeshStandardMaterial({ color: 0x343b45, roughness: 0.95, side: THREE.BackSide })); // BackSide: walls nearest the camera vanish
+room.position.set(...mid(ROOM));
+room.receiveShadow = true;
+scene.add(room);
+const boxMat = new THREE.MeshStandardMaterial({ color: 0x4a5563, roughness: 0.8 });
+for (const b of BOXES) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(...size(b)), boxMat);
+  m.position.set(...mid(b));
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+}
+{ // 1 m floor grid, for scale
+  const g = [];
+  for (let x = ROOM[0][0]; x <= ROOM[1][0]; x++) g.push(x, 0.002, ROOM[0][2], x, 0.002, ROOM[1][2]);
+  for (let z = Math.ceil(ROOM[0][2]); z <= ROOM[1][2]; z++) g.push(ROOM[0][0], 0.002, z, ROOM[1][0], 0.002, z);
+  const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(g, 3));
+  scene.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x5b6878, transparent: true, opacity: 0.35 })));
+}
+
+// ---------- shared shader: one static buffer per sensor; the shader shows the points inside the integration window ----------
+const SHARED = { uScans: { value: 0 }, uWindow: { value: 0.5 }, uSize: { value: 0.014 }, uPx: { value: 1 }, uMinPx: { value: 2 } };
+const pointMaterial = (S, flatView) => new THREE.ShaderMaterial({
+  uniforms: S.uniforms, defines: flatView ? { FLAT: 1 } : {},
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    uniform float uTime, uWindow, uFirst, uPeriod, uSize, uPx, uMinPx, uScans, uSince, uScan, uHasScan;
+    attribute float aTime;
+    varying float vAge, vState;                                // state: 0 as fired, 1 delivered scan, 2 scan being assembled
+    void main() {
+      float age = mod(uTime - aTime, uPeriod);                 // seconds since this beam last fired
+      bool on = uFirst < 0.5 || aTime <= uTime;                // has it fired at all yet
+      if (uScans > 0.5) {
+        // uSince = time since the driver last published; the scan before that instant is what software holds
+        bool assembling = age < uSince;
+        on = on && (assembling || (uHasScan > 0.5 && age < uSince + uScan));
+        vState = assembling ? 2.0 : 1.0;
+        vAge = 0.0;
+      } else {
+        on = on && age < uWindow;
+        vState = 0.0;
+        vAge = age / min(uWindow, uPeriod);
+      }
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      #ifdef FLAT
+        gl_PointSize = uMinPx;
+      #else
+        mv.xyz *= 0.997;                                       // lift off the surface the point lies on
+        gl_PointSize = clamp(uSize * uPx / -mv.z, uMinPx, 8.0 * uMinPx);
+      #endif
+      gl_Position = on ? projectionMatrix * mv : vec4(2.0, 2.0, 2.0, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform vec3 uFresh, uOld;
+    varying float vAge, vState;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float r = dot(c, c);
+      if (r > 0.25) discard;
+      vec3 col = mix(uFresh * 1.5, uOld * 0.6, smoothstep(0.0, 1.0, vAge));
+      #ifndef FLAT
+        col += vec3(2.0, 1.8, 1.4) * exp(-vAge * 40.0);        // newest returns glow hot
+      #endif
+      float alpha = (1.0 - 0.55 * vAge) * smoothstep(0.25, 0.1, r);
+      if (vState > 1.5) { col = vec3(0.5); alpha *= 0.3; }     // not delivered yet: faint grey
+      else if (vState > 0.5) col = uFresh * 1.3;               // delivered scan: steady
+      gl_FragColor = vec4(col, alpha);
+    }`,
+});
+const geoOf = (S, positions) => new THREE.BufferGeometry()
+  .setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  .setAttribute('aTime', new THREE.BufferAttribute(S.time, 1));
+const cloudOf = (S, positions, flatView) => {
+  const cloud = new THREE.Points(geoOf(S, positions), pointMaterial(S, flatView));
+  cloud.frustumCulled = false;
+  return cloud;
+};
+
+// ---------- 2D pattern panel: both sensors in one canvas, stacked, at the same degrees-per-pixel ----------
+const patternEl = document.getElementById('pattern');
+const flatRenderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+flatRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+patternEl.appendChild(flatRenderer.domElement);
+const flatScene = new THREE.Scene();
+const PAD = 2, GAP = 5;       // degrees
+let flatBottom = PAD;         // running lower edge, in panel degrees
+
+// ---------- per-sensor scene objects ----------
+// The CAD files carry little or no appearance data: finishes are chosen to resemble product photos.
+const metal = (color, roughness) => new THREE.MeshStandardMaterial({ color, metalness: 1, roughness });
+const glass = new THREE.MeshPhysicalMaterial({ color: 0x030304, roughness: 0.07, clearcoat: 1, clearcoatRoughness: 0.03 });
+const MAT = {
+  dome: glass, body: metal(0x23262a, 0.42), base: metal(0x2a2d31, 0.5), detail: metal(0x23262a, 0.42),
+  connector: metal(0xb4b8bd, 0.28), screw: metal(0x60656b, 0.35), pin: metal(0x60656b, 0.35),
+  insert: new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.6 }),
+  badge: new THREE.MeshStandardMaterial({ color: 0x0b0b0c, roughness: 0.3 }),
+  window: glass, alu: metal(0xc4c8cd, 0.38), cap: metal(0xaeb3b9, 0.45),
+};
+const MAX_BEAMS = 256;        // the most recent beams, drawn from where they leave the sensor to their hit
+const stand = metal(0x3a3f45, 0.5);
+for (const S of SENSORS) {
+  S.uniforms = { ...SHARED, uTime: { value: 0 }, uFirst: { value: 1 }, uPeriod: { value: S.period },
+    uSince: { value: 0 }, uScan: { value: 0.1 }, uHasScan: { value: 0 },
+    uFresh: { value: new THREE.Vector3(...S.fresh) }, uOld: { value: new THREE.Vector3(...S.old) } };
+
+  S.rig = new THREE.Group();  // model, stand, axes and FOV limits; origin = sensor origin
+  S.rig.position.set(...O);
+  scene.add(S.rig);
+  new GLTFLoader().load(S.glb, (gltf) => {
+    const model = gltf.scene;
+    model.scale.setScalar(S.cadScale);
+    model.rotation.y = S.cadYaw;
+    model.position.y = S.bottom + S.cadOriginAboveBottom;
+    model.traverse((o) => { if (o.isMesh) { o.material = MAT[o.name] ?? o.material; o.castShadow = o.receiveShadow = true; } });
+    S.rig.add(model);
+  });
+  { // stand, below the field of view
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(S.plate, 0.006, S.plate), stand);
+    plate.position.y = S.bottom - 0.003;
+    const postH = O[1] + S.bottom - 0.006;
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, postH, 32), stand);
+    post.position.y = S.bottom - 0.006 - postH / 2;
+    const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.02, 48), stand);
+    foot.position.y = -O[1] + 0.01;
+    for (const o of [plate, post, foot]) { o.castShadow = o.receiveShadow = true; S.rig.add(o); }
+  }
+  S.axes = new THREE.AxesHelper(0.1);             // sensor frame: red x forward, green y left, blue z up
+  S.axes.rotation.x = -Math.PI / 2;
+  S.rig.add(S.axes);
+  { // the two cones that bound the vertical field of view
+    const v = [], R = 0.3, STEPS = 96;
+    for (const e of S.fovEl) {
+      const r = R * Math.cos(e * DEG), y = R * Math.sin(e * DEG);
+      for (let i = 0; i < STEPS; i++) {
+        const a = i / STEPS * 2 * Math.PI, b = (i + 1) / STEPS * 2 * Math.PI;
+        v.push(r * Math.cos(a), y, r * Math.sin(a), r * Math.cos(b), y, r * Math.sin(b));
+        if (i % 12 === 0) v.push(0, 0, 0, r * Math.cos(a), y, r * Math.sin(a));
+      }
+    }
+    S.fov = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(v, 3)),
+      new THREE.LineBasicMaterial({ color: new THREE.Color(...S.fresh), transparent: true, opacity: 0.35 }));
+    S.rig.add(S.fov);
+  }
+
+  S.cloud = cloudOf(S, S.hit, false);
+  scene.add(S.cloud);
+  S.beamPos = new Float32Array(MAX_BEAMS * 6); S.beamCol = new Float32Array(MAX_BEAMS * 6);
+  S.beamGeo = new THREE.BufferGeometry()
+    .setAttribute('position', new THREE.BufferAttribute(S.beamPos, 3))
+    .setAttribute('color', new THREE.BufferAttribute(S.beamCol, 3));
+  S.beams = new THREE.LineSegments(S.beamGeo, new THREE.LineBasicMaterial(
+    { vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  S.beams.frustumCulled = false;
+  scene.add(S.beams);
+  S.prevHead = 0;
+}
+// stack the pattern bands from the bottom up, last sensor lowest
+for (const S of [...SENSORS].reverse()) {
+  S.flatCloud = cloudOf(S, S.flat, true);
+  S.flatCloud.position.y = flatBottom - S.fovEl[0];   // panel y of elevation 0
+  flatScene.add(S.flatCloud);
+  flatBottom += S.fovEl[1] - S.fovEl[0] + GAP;
+}
+const FLAT_TOP = flatBottom - GAP + PAD;
+const flatCam = new THREE.OrthographicCamera(0, 360, FLAT_TOP, 0, -1, 1);
+function layoutPattern() {      // fit the panel to the bands on show and label them
+  const shown = SENSORS.filter((S) => P.chart === 'both' || S.id === P.sensor);
+  for (const S of SENSORS) S.flatCloud.visible = shown.includes(S);
+  const lo = Math.min(...shown.map((S) => S.flatCloud.position.y + S.fovEl[0])) - PAD;
+  const hi = Math.max(...shown.map((S) => S.flatCloud.position.y + S.fovEl[1])) + PAD;
+  flatCam.bottom = lo; flatCam.top = hi;
+  flatCam.updateProjectionMatrix();
+  patternEl.querySelectorAll('span').forEach((e) => e.remove());
+  const tick = (text, css, cls = '') => { const e = document.createElement('span'); e.textContent = text; e.style.cssText = css; e.className = cls; patternEl.appendChild(e); };
+  const yPct = (y) => (hi - y) / (hi - lo) * 100;
+  for (const a of [0, 90, 180, 270, 360]) tick(a + '°', `left:${a / 3.6}%;top:100%;transform:translate(-50%,4px)`);
+  for (const S of shown) {
+    const y0 = S.flatCloud.position.y;
+    for (const e of [S.fovEl[0], 0, S.fovEl[1]]) tick((e > 0 ? '+' : '') + Math.round(e) + '°', `right:100%;top:${yPct(y0 + e)}%;transform:translate(-6px,-50%)`);
+    tick(`${S.name} (${S.kind})`, `left:6px;top:${yPct(y0 + S.fovEl[1])}%;transform:translateY(-3px);background:#0a0d11cc;padding:0 4px`, S.id);
+  }
+  document.getElementById('patternTitle').textContent = 'Beam directions: azimuth × elevation' + (shown.length > 1 ? ', same angular scale for both' : '');
+}
+
+// ---------- post-processing ----------
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.55, 0.5, 1.0); // threshold 1: only the laser returns bloom
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// ---------- coverage chart ----------
+const cov = document.getElementById('cov');
+const CX = (t) => 34 + t / T_MAX * 256, CY = (c) => 188 - c * 180;
+function drawChart() {
+  for (const S of SENSORS) setCells(S, P.cell);
+  document.getElementById('covTitle').textContent = `FOV coverage vs integration time (${P.cell}° cells)`;
+  cov.innerHTML =
+    [0, 0.5, 1].map((c) => `<line x1="34" x2="290" y1="${CY(c)}" y2="${CY(c)}" stroke="#1b232c"/><text x="28" y="${CY(c) + 4}" text-anchor="end">${c * 100}%</text>`).join('') +
+    [0, 1, 2, 3, 4].map((t) => `<text x="${CX(t)}" y="206" text-anchor="middle">${t} s</text>`).join('') +
+    SENSORS.map((S) => `<g id="g-${S.id}"><polyline class="${S.id}" fill="none" stroke-width="1.5" points="${CX(0)},${CY(0)} ${S.curve.map((c, i) => `${CX((i + 1) / 100).toFixed(1)},${CY(c).toFixed(1)}`).join(' ')}"/>` +
+      `<text class="${S.id}" x="288" y="${CY(S.curve.at(-1)) + (S.curve.at(-1) > SENSORS.find((o) => o !== S).curve.at(-1) ? -6 : 14)}" text-anchor="end">${S.name}</text>` +
+      `<circle id="dot-${S.id}" r="4" fill="#fff" stroke="none"/></g>`).join('');
+  for (const S of SENSORS) { S.dot = cov.querySelector('#dot-' + S.id); S.plot = cov.querySelector('#g-' + S.id); }
+}
+
+// ---------- controls ----------
+let elapsed = 0;                 // seconds of scan time played so far
+const P = { sensor: 'mid360', chart: 'selected', show: 'fired', midRate: 10, osMode: '1024x10', playing: true, speed: 0.05, window: 0.5, cell: 0.25, pointSize: 14, beams: true, fov: true, axes: true, bloom: true,
+  restart: () => { elapsed = 0; }, room: () => lookFrom(5.0, 2.7, 3.9), close: () => lookFrom(0.2, O[1] + 0.08, 0.24) };
+for (const [k, v] of new URLSearchParams(location.search)) { // e.g. ?close&sensor=os1&speed=1&window=0.1
+  if (typeof P[k] === 'function') P[k](); else if (k in P) P[k] = isNaN(+v) ? v : +v;
+}
+const gui = new GUI({ title: 'Controls', width: 340 });
+const delivery = gui.addFolder('REAL · set on the sensor or its driver');
+const viewer = gui.addFolder('VIEWER · playback and analysis');
+viewer.add(P, 'sensor', Object.fromEntries(SENSORS.map((S) => [`${S.name} (${S.kind})`, S.id]))).name('sensor in 3D').onChange(layoutPattern);
+viewer.add(P, 'chart', { 'selected sensor only': 'selected', 'both sensors': 'both' }).name('charts below').onChange(layoutPattern);
+viewer.add(P, 'show', { 'beams as they fire': 'fired', 'scans as the driver delivers them': 'scans' });
+viewer.add(P, 'playing').name('play (space)').listen();
+viewer.add(P, 'speed', { 'real time': 1, '1/4': 0.25, '1/20': 0.05, '1/200': 0.005, '1/2,000': 0.0005, '1/20,000': 0.00005 }).name('playback speed');
+viewer.add(P, 'window', { '0.1 s (one 10 Hz frame)': 0.1, '0.2 s': 0.2, '0.5 s': 0.5, '1 s': 1, '2 s': 2, '4 s': T_MAX }).name('integration time');
+viewer.add(P, 'cell', { '0.25° (about one beam width)': 0.25, '0.5°': 0.5, '1°': 1 }).name('coverage cell').onChange(drawChart);
+viewer.add(P, 'restart');
+// Scan delivery. Mid-360: livox_ros_driver2 cuts the point stream at publish_freq, capped at 100 Hz.
+// OS1: one scan per revolution; these are the 10 and 20 Hz modes in Ouster's SDK.
+const OS = SENSORS[1];
+const applyOsMode = () => {
+  [OS.cols, OS.hz] = P.osMode.split('x').map(Number);
+  cast([OS]);
+  OS.uniforms.uPeriod.value = OS.period;
+  for (const [cloud, positions] of [[OS.cloud, OS.hit], [OS.flatCloud, OS.flat]]) { cloud.geometry.dispose(); cloud.geometry = geoOf(OS, positions); }
+};
+delivery.add(P, 'midRate', { '10 Hz': 10, '20 Hz': 20, '50 Hz': 50, '100 Hz (driver maximum)': 100 }).name('Mid-360 publish rate (driver)');
+delivery.add(P, 'osMode', ['512x10', '1024x10', '2048x10', '512x20', '1024x20']).name('OS1 lidar mode (sensor)').onChange(() => { applyOsMode(); drawChart(); });
+if (P.osMode !== '1024x10') applyOsMode();
+const look = gui.addFolder('VIEWER · camera and display');
+look.add(P, 'room').name('whole room');
+look.add(P, 'close').name('sensor close-up');
+look.add(P, 'pointSize', 4, 40, 1).name('point size (mm)');
+look.add(P, 'beams').name('live beams');
+look.add(P, 'fov').name('FOV limits');
+look.add(P, 'axes').name('sensor axes');
+look.add(P, 'bloom');
+addEventListener('keydown', (e) => { if (e.code === 'Space') { P.playing = !P.playing; e.preventDefault(); } });
+drawChart();
+layoutPattern();
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight, pr = renderer.getPixelRatio();
+  renderer.setSize(w, h);
+  composer.setPixelRatio(pr);
+  composer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  SHARED.uPx.value = h * pr / (2 * Math.tan(camera.fov * DEG / 2)); // pixels per metre at 1 m
+  SHARED.uMinPx.value = 1.6 * pr;
+  flatRenderer.setSize(patternEl.clientWidth, patternEl.clientHeight);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- animation ----------
+let last = performance.now();
+const fmt = new Intl.NumberFormat('en-US');
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  if (P.playing) elapsed += dt * P.speed;
+  SHARED.uWindow.value = P.window;
+  SHARED.uSize.value = P.pointSize / 1000;
+  bloom.enabled = P.bloom;
+
+  const scans = P.show === 'scans';
+  SHARED.uScans.value = scans ? 1 : 0;
+  let text = `t = ${elapsed.toFixed(4)} s   speed ${P.speed}×   ` +
+    (scans ? 'bright: last scan delivered · grey: scan still being assembled\n' : `integration time ${Math.min(elapsed, P.window).toFixed(2)} s\n`);
+  for (const S of SENSORS) {
+    const active = S.id === P.sensor;
+    const head = Math.floor(elapsed * S.rate / S.group) * S.group;        // points fired so far
+    const span = Math.min(head, Math.round(P.window * S.rate));           // points fired inside the window
+    S.uniforms.uTime.value = elapsed % S.period;
+    S.uniforms.uFirst.value = elapsed < S.period ? 1 : 0;
+    const T = S === OS ? S.period : 1 / P.midRate;                        // time between delivered scans
+    const k = Math.floor(elapsed / T + 1e-9), per = Math.round(T * S.rate); // scans delivered so far, points in each
+    S.uniforms.uSince.value = elapsed - k * T;
+    S.uniforms.uScan.value = T;
+    S.uniforms.uHasScan.value = k > 0 ? 1 : 0;
+    S.rig.visible = S.cloud.visible = active;
+    S.fov.visible = P.fov; S.axes.visible = P.axes;
+
+    // live beams: everything fired since the last frame, at least the last four
+    const n = active && P.beams ? Math.min(head, Math.max(4, Math.min(MAX_BEAMS, head - S.prevHead))) : 0;
+    S.prevHead = head;
+    for (let k = 0; k < n; k++) {
+      const i = (head - 1 - k) % S.n, f = 1.6 * (1 - k / n) * Math.min(1, 24 / n);
+      S.beamPos.set(S.org.subarray(i * 3, i * 3 + 3), k * 6);
+      S.beamPos.set(S.hit.subarray(i * 3, i * 3 + 3), k * 6 + 3);
+      for (let j = 0; j < 6; j++) S.beamCol[k * 6 + j] = S.fresh[j % 3] * f;
+    }
+    S.beamGeo.setDrawRange(0, n * 2);
+    S.beamGeo.attributes.position.needsUpdate = S.beamGeo.attributes.color.needsUpdate = true;
+
+    const c = scans ? liveCoverage(S, k * per, Math.max(0, k - 1) * per) : liveCoverage(S, head, head - span);
+    S.plot.style.display = active || P.chart === 'both' ? '' : 'none';
+    S.dot.setAttribute('cx', CX(scans ? Math.min(k, 1) * T : Math.min(elapsed, P.window))); S.dot.setAttribute('cy', CY(c));
+    text += `<span class="${S.id}">${(active ? '▶ ' : '  ') + S.name.padEnd(14)} ` + (scans
+      ? `scan #${String(k).padEnd(5)} ${fmt.format(per).padStart(7)} points every ${(T * 1000).toFixed(0).padStart(3)} ms`
+      : `${fmt.format(span).padStart(9)} points`) + `   FOV coverage ${(c * 100).toFixed(1).padStart(5)}%</span>\n`;
+    if (active) {
+      document.getElementById('title').textContent = `${S.name} · ${S.kind} scan`;
+      document.getElementById('subtitle').textContent = `360° × (${S.elMin.toFixed(1)}° … +${S.elMax.toFixed(1)}°) · ${S.note}`;
+    }
+  }
+  stats.innerHTML = text;
+
+  controls.update();
+  composer.render();
+  flatRenderer.render(flatScene, flatCam);
+});
+</script>
+</body>
+</html>
